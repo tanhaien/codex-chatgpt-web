@@ -6,14 +6,16 @@ import type { ProviderAdapter } from "../base";
 import { parseDataUrl } from "../image";
 import { ChatGptWebAdapterError } from "./adapter-error";
 import { ChatGptBrowserWorker } from "./browser-worker";
-import { extractChatGptTurnEnvironment, extractChatGptTurnIdentity } from "./environment";
+import { extractChatGptTurnEnvironment, extractChatGptTurnIdentity, extractChatGptThreadSpawnLineage } from "./environment";
 import { CHATGPT_WEB_LUNA_MODEL_ID, resolveChatGptWebModelMode, type ChatGptWebCapabilities } from "./model";
 import { chatGptReadOnlyContextWarning, compileChatGptWebPrompt } from "./prompt";
 import { chatGptWebTurnRetryPolicy } from "./retry-policy";
 import { TurnBroker, type BrokerToolRequest, type BrokerToolResult, type TurnBrokerOwner } from "./turn-broker";
 import { ChatGptTextFeed, ChatGptTraceFeed, chatGptCompactionSourceExecutionKey, chatGptTurnExecutionKey, chatGptTurnRetryKey, chatGptTurnSessions, type ChatGptBrowserOutcome, type ChatGptTraceEvent, type ChatGptTurnRuntime, type ChatGptTurnSession } from "./turn-execution";
-import { estimateChatGptWebUsage, resolveBiggerContextMultipartParts } from "./usage";
+import { estimateChatGptWebInputTokens, estimateChatGptWebUsage, resolveBiggerContextMultipartParts } from "./usage";
+import { CHATGPT_LUNA_BROWSER_INPUT_TOKEN_BUDGET } from "./input-tokens";
 import { ChatGptThreadEnvironmentStore } from "./thread-environment";
+import { ProjectRegistry } from "../../project-registry";
 import {
   ChatGptLunaCheckpointStore,
   type CapturedChatGptLunaCheckpoint,
@@ -227,6 +229,11 @@ export function createChatGptWebAdapter(
       ? resolve(expandUserPath(provider.chatgptWeb.lunaCheckpointStatePath))
       : undefined,
   );
+  const projectRegistry = new ProjectRegistry(
+    provider.chatgptWeb?.projectRegistryStatePath
+      ? resolve(expandUserPath(provider.chatgptWeb.projectRegistryStatePath))
+      : undefined,
+  );
   const currentUsageInput = (parsed: CodexParsedRequest): CodexParsedRequest => (
     parsed.modelId === CHATGPT_WEB_LUNA_MODEL_ID && !parsed._compactionRequest
       ? lunaCheckpointStore.apply(parsed).parsed
@@ -238,6 +245,7 @@ export function createChatGptWebAdapter(
     environment: ReturnType<typeof extractChatGptTurnEnvironment> | undefined,
     traceId: string,
     turnCapabilities: ChatGptWebCapabilities,
+    projectContinuity?: string,
   ): ChatGptTurnRuntime => {
     const mode = resolveChatGptWebModelMode(parsed.modelId, parsed.options.reasoning, turnCapabilities);
     const identity = extractChatGptTurnIdentity(parsed);
@@ -252,6 +260,7 @@ export function createChatGptWebAdapter(
       : undefined;
     const compileOptions = {
       captureLunaCheckpoint,
+      ...(projectContinuity ? { projectContinuity } : {}),
       ...(experimentalMultipartParts !== undefined
         ? { experimentalMultipartParts }
         : {}),
@@ -273,7 +282,23 @@ export function createChatGptWebAdapter(
     const finalizeCheckpoint = (browser: Promise<string>): Promise<string> => browser.then(answer => {
       if (!captureLunaCheckpoint) return answer;
       if (checkpointCaptureError) throw checkpointCaptureError;
-      if (capturedCheckpoint) lunaCheckpointStore.commit(parsed, capturedCheckpoint, answer);
+      if (capturedCheckpoint) {
+        lunaCheckpointStore.commit(parsed, capturedCheckpoint, answer);
+        if (identity.threadId) {
+          const project = projectRegistry.getProjectForThread(identity.threadId);
+          if (project) {
+            if ("summary" in capturedCheckpoint.checkpoint) {
+              projectRegistry.updateSemanticState(project.projectId, { summary: capturedCheckpoint.checkpoint.summary });
+            } else if ("objective" in capturedCheckpoint.checkpoint) {
+              projectRegistry.updateSemanticState(project.projectId, {
+                summary: capturedCheckpoint.checkpoint.objective,
+                keyDecisions: capturedCheckpoint.checkpoint.decisions,
+                activeTasks: capturedCheckpoint.checkpoint.pending,
+              });
+            }
+          }
+        }
+      }
       return answer;
     });
     const browserAbort = new AbortController();
@@ -384,6 +409,18 @@ export function createChatGptWebAdapter(
         : configuredCapabilities;
       const mode = resolveChatGptWebModelMode(parsed.modelId, parsed.options.reasoning, turnCapabilities);
       const retryKey = `${executionNamespace}:${chatGptTurnRetryKey(parsed)}`;
+      const activeCooldown = chatGptWebTurnRetryPolicy.cooldownError(executionNamespace);
+      if (activeCooldown) {
+        emit({
+          type: "error",
+          message: activeCooldown.message,
+          status: activeCooldown.status,
+          errorType: activeCooldown.errorType,
+          code: activeCooldown.code,
+          retryable: false,
+        });
+        return;
+      }
       const exhaustedRetry = chatGptWebTurnRetryPolicy.exhaustedError(retryKey);
       if (exhaustedRetry) {
         emit({
@@ -397,17 +434,30 @@ export function createChatGptWebAdapter(
         return;
       }
       let environment: ReturnType<typeof extractChatGptTurnEnvironment> | undefined;
+      const identity = extractChatGptTurnIdentity(parsed);
+      const lineage = extractChatGptThreadSpawnLineage(parsed);
+      if (lineage) {
+        projectRegistry.linkThreadToParent(lineage.threadId, lineage.parentThreadId);
+      }
       if (mode.localTools) {
         try {
           environment = environmentStore.resolve(parsed);
+          if (identity.threadId) {
+            projectRegistry.resolveProject(environment, identity.threadId);
+          }
         } catch (error) {
-          const identity = extractChatGptTurnIdentity(parsed);
           console.warn(
             `[chatgpt-web] trusted environment unavailable (thread_id=${identity.threadId ? "present" : "missing"}, turn_id=${identity.turnId ? "present" : "missing"}, previous_response_id=${parsed.previousResponseId ?? "none"}, replay_prefix_items=${parsed._replayPrefixLen ?? 0}, context_messages=${parsed.context.messages.length})`,
           );
           throw error;
         }
       }
+      const currentProject = environment
+        ? projectRegistry.resolveProject(environment, identity.threadId)
+        : (identity.threadId ? projectRegistry.getProjectForThread(identity.threadId) : undefined);
+      const projectContinuity = currentProject
+        ? projectRegistry.getProjectContinuityContext(currentProject.projectId)
+        : undefined;
       if (parsed._compactionRequest) {
         const responseExecutionKey = `${executionNamespace}:${chatGptCompactionSourceExecutionKey(parsed)}`;
         await chatGptTurnSessions.retireAndWait(responseExecutionKey);
@@ -417,7 +467,7 @@ export function createChatGptWebAdapter(
       const traceId = createHash("sha256").update(executionKey).digest("hex").slice(0, 12);
       const session = chatGptTurnSessions.getOrCreate(
         executionKey,
-        () => startRuntime(parsed, environment, traceId, turnCapabilities),
+        () => startRuntime(parsed, environment, traceId, turnCapabilities, projectContinuity),
         traceId,
       );
       const heartbeat = setInterval(() => emit({ type: "heartbeat" }), 10_000);
@@ -448,8 +498,8 @@ export function createChatGptWebAdapter(
               session.setFinalReasoning(reasoning);
               session.setFinalEvents(events);
             }
-            emitBrowserCompletion(settled, estimateChatGptWebUsage(currentUsageInput(parsed), { answer: settled.answer, reasoning }, turnCapabilities), emit);
-            chatGptWebTurnRetryPolicy.clear(retryKey);
+            emitBrowserCompletion(settled, estimateChatGptWebUsage(currentUsageInput(parsed), { answer: settled.answer, reasoning }, turnCapabilities, { projectContinuity }), emit);
+            chatGptWebTurnRetryPolicy.recordSuccess(executionNamespace, retryKey);
             return;
           }
 
@@ -465,7 +515,7 @@ export function createChatGptWebAdapter(
               if (results.length === 0) {
                 const reasoning = session.reasoningForOutstandingReplay();
                 replayEvents(session.eventsForOutstandingReplay(), emit);
-                emitToolBatch(outstanding, estimateChatGptWebUsage(currentUsageInput(parsed), { reasoning, toolRequests: outstanding }, turnCapabilities), emit);
+                emitToolBatch(outstanding, estimateChatGptWebUsage(currentUsageInput(parsed), { reasoning, toolRequests: outstanding }, turnCapabilities, { projectContinuity }), emit);
                 return;
               }
               if (results.length !== outstanding.length) {
@@ -474,6 +524,16 @@ export function createChatGptWebAdapter(
               for (const message of results) {
                 await broker.completeTool(turnToken, message.toolCallId, brokerResult(message));
                 session.markResultDelivered(message.toolCallId);
+              }
+              const recheckedTokens = estimateChatGptWebInputTokens(
+                currentUsageInput(parsed),
+                turnCapabilities,
+                { projectContinuity },
+              );
+              if (recheckedTokens > CHATGPT_LUNA_BROWSER_INPUT_TOKEN_BUDGET) {
+                console.warn(
+                  `[chatgpt-web] context size after tools reached ${recheckedTokens.toLocaleString("en-US")} tokens (budget: ${CHATGPT_LUNA_BROWSER_INPUT_TOKEN_BUDGET.toLocaleString("en-US")})`,
+                );
               }
             }
           } else if (session.outstanding().length > 0) {
@@ -534,10 +594,10 @@ export function createChatGptWebAdapter(
                 }
                 emitBrowserCompletion(
                   next.outcome,
-                  estimateChatGptWebUsage(currentUsageInput(parsed), { answer: next.outcome.answer, reasoning: roundReasoning }, turnCapabilities),
+                  estimateChatGptWebUsage(currentUsageInput(parsed), { answer: next.outcome.answer, reasoning: roundReasoning }, turnCapabilities, { projectContinuity }),
                   emit,
                 );
-                chatGptWebTurnRetryPolicy.clear(retryKey);
+                chatGptWebTurnRetryPolicy.recordSuccess(executionNamespace, retryKey);
                 return;
               }
               if (!turnToken || session.runtime.mode !== "tools") {
@@ -548,7 +608,7 @@ export function createChatGptWebAdapter(
               session.setOutstanding(next.requests, roundReasoning, roundEvents);
               emitToolBatch(
                 next.requests,
-                estimateChatGptWebUsage(currentUsageInput(parsed), { reasoning: roundReasoning, toolRequests: next.requests }, turnCapabilities),
+                estimateChatGptWebUsage(currentUsageInput(parsed), { reasoning: roundReasoning, toolRequests: next.requests }, turnCapabilities, { projectContinuity }),
                 emit,
               );
               return;
@@ -559,7 +619,9 @@ export function createChatGptWebAdapter(
         });
       } catch (error) {
         const handledError = error instanceof ChatGptWebAdapterError && error.retryable
-          ? chatGptWebTurnRetryPolicy.recordRetryableFailure(retryKey, error)
+          ? (error.code === "rate_limit_exceeded" || error.status === 429
+            ? chatGptWebTurnRetryPolicy.recordRateLimit(executionNamespace, retryKey, error)
+            : chatGptWebTurnRetryPolicy.recordRetryableFailure(retryKey, error))
           : error;
         if (!(error instanceof ChatGptWebAdapterError && error.retryable)) {
           chatGptWebTurnRetryPolicy.clear(retryKey);

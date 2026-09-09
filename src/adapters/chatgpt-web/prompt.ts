@@ -24,6 +24,7 @@ export interface CompiledChatGptWebPrompt {
 
 export interface CompileChatGptWebPromptOptions {
   captureLunaCheckpoint?: boolean;
+  projectContinuity?: string;
   experimentalMultipartParts?: ChatGptWebMultipartPartCount;
 }
 
@@ -452,6 +453,13 @@ export function compileChatGptWebPrompt(
     const answerContract = captureLunaCheckpoint
       ? "Return the complete answer that the outer Codex task should receive, then the required private checkpoint tail."
       : "Return only the answer that the outer Codex task should receive.";
+    const projectContinuitySection = options?.projectContinuity?.trim()
+      ? [
+        "<project_continuity>",
+        options.projectContinuity.trim(),
+        "</project_continuity>",
+      ]
+      : [];
     if (multipartEnabled) {
       const records: MultipartContextRecord[] = [
         ...system.map((content, system_index) => ({ kind: "system" as const, system_index, content })),
@@ -468,6 +476,7 @@ export function compileChatGptWebPrompt(
           ...transportContract,
           ...proDelegationContract,
           ...checkpointContract,
+          ...projectContinuitySection,
           answerContract,
           ...transportResume,
         ].join("\n"),
@@ -480,6 +489,7 @@ export function compileChatGptWebPrompt(
       ...transportContract,
       ...proDelegationContract,
       ...checkpointContract,
+      ...projectContinuitySection,
       answerContract,
       "<codex_context_json>",
       envelopeJson,
